@@ -34,6 +34,8 @@ jobs:
         uses: github/codeql-action/init@v4
         with:
           languages: java-kotlin,c-cpp
+          paths-ignore: |
+            - 'app/src/cpp/whisper.cpp/bindings/java/**'
 
       - name: Build app (captures Java/Kotlin and native C++ compilation)
         run: ./gradlew --no-daemon clean assembleDebug
@@ -42,5 +44,3 @@ jobs:
         uses: github/codeql-action/analyze@v4
         with:
           category: "/language:java-kotlin,c-cpp"
-          
-
