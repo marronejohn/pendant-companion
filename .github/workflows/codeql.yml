@@ -19,6 +19,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Remove vendored whisper.cpp Java bindings from scan
+        run: rm -rf app/src/cpp/whisper.cpp/bindings/java
+
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -34,8 +37,6 @@ jobs:
         uses: github/codeql-action/init@v4
         with:
           languages: java-kotlin,c-cpp
-          paths-ignore: |
-            - 'app/src/cpp/whisper.cpp/bindings/java/**'
 
       - name: Build app (captures Java/Kotlin and native C++ compilation)
         run: ./gradlew --no-daemon clean assembleDebug
