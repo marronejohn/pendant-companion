@@ -10,7 +10,7 @@ on:
 
 jobs:
   analyze:
-    name: Analyze (java-kotlin, c-cpp)
+    name: Analyze (kotlin, c-cpp)
     runs-on: ubuntu-latest
     permissions:
       security-events: write
@@ -36,12 +36,12 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
-          languages: java-kotlin,c-cpp
+          languages: kotlin,c-cpp
 
-      - name: Build app (captures Java/Kotlin and native C++ compilation)
+      - name: Build app (captures Kotlin and native C++ compilation)
         run: ./gradlew --no-daemon clean assembleDebug
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
         with:
-          category: "/language:java-kotlin,c-cpp"
+          category: "/language:kotlin,c-cpp"
