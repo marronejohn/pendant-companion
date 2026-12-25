@@ -1,5 +1,6 @@
 package com.pendantcompanion.ui
 
+import com.pendantcompanion.SyncJournal
 import com.pendantcompanion.ReflectionAi
 import android.app.Application
 import android.bluetooth.BluetoothDevice
@@ -118,6 +119,8 @@ class PendantViewModel(app: Application) : AndroidViewModel(app) {
         )
         // Keep the daily-insights alarm armed whenever the app opens.
         try { ReflectionAi.armNext(getApplication()) } catch (_: Exception) {}
+        // replay + compact the sync journal from any crash mid-sync
+        try { SyncJournal.compact(flashPagesDir()) } catch (_: Exception) {}
     }
 
     /** One pendant recording session found among the saved flash pages. */
@@ -1277,6 +1280,22 @@ class PendantViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 } catch (_: Exception) { /* storage readout failed: do the full sync */ }
                 val ack = ackMode.value
+                // Crash-safe sync journal: every durable page save and every
+                // erase request is fsynced to sync_journal.jsonl BEFORE the
+                // pendant is told anything, so a crash mid-sync can never
+                // leave the pendant and this phone disagreeing about who
+                // holds what. Erases advance only to the contiguous floor:
+                // every page at or below it is durably on this phone.
+                val journalDir = flashPagesDir()
+                val durable = java.util.Collections.newSetFromMap(
+                    java.util.concurrent.ConcurrentHashMap<Int, Boolean>())
+                dir.listFiles { f -> f.name.startsWith("page_") }?.forEach {
+                    pageRe.find(it.name)?.groupValues?.get(1)?.toIntOrNull()?.let { durable.add(it) }
+                }
+                SyncJournal.savedOrErasedIndices(journalDir).forEach { durable.add(it) }
+                var lastErasedFloor = SyncJournal.maxErasedIndex(journalDir)
+                val oldestAtStart = try { storageStatus(s).oldestPage } catch (_: Exception) { -1 }
+                if (oldestAtStart > 0) lastErasedFloor = maxOf(lastErasedFloor, oldestAtStart - 1)
                 // Boost: a single dedicated worker at boosted thread priority
                 // takes each flash page off the Bluetooth notify thread, so
                 // parsing and disk writes never make the pendant's stream
@@ -1345,9 +1364,25 @@ class PendantViewModel(app: Application) : AndroidViewModel(app) {
                                 prog(pages.get(), frames.get(), bytes.get(), lastIdx.get(),
                                     "page ${fp.index} (${fp.rawPageBytes.size} B, ${fp.opusFrames.size} frames)")
                             }
-                            if (ack && ackThisPage) scope.launch(Dispatchers.IO) {
-                                ackMutex.withLock {
-                                    try { s.deleteFlashPageUpTo(fp.index) } catch (_: Exception) {}
+                            if (ack && ackThisPage) {
+                                SyncJournal.append(journalDir, SyncJournal.OP_SAVED, fp.index, f.name, f.length())
+                                durable.add(fp.index)
+                                scope.launch(Dispatchers.IO) {
+                                    ackMutex.withLock {
+                                        var floor = lastErasedFloor
+                                        while (durable.contains(floor + 1)) floor++
+                                        if (floor > lastErasedFloor) {
+                                            SyncJournal.append(journalDir, SyncJournal.OP_ERASE_PENDING, floor)
+                                            try {
+                                                s.deleteFlashPageUpTo(floor)
+                                                lastErasedFloor = floor
+                                            } catch (_: Exception) {
+                                                // erase request failed: the entry stays
+                                                // erase_pending and the next sync re-derives
+                                                // the floor from disk + storage readout
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1413,6 +1448,13 @@ class PendantViewModel(app: Application) : AndroidViewModel(app) {
                 try {
                 val st2 = kotlinx.coroutines.withTimeoutOrNull(6_000) { storageStatus(s) }
                 if (st2 != null) {
+                    // confirm erases the pendant no longer holds, then compact
+                    if (st2.oldestPage > 0) {
+                        for (i in SyncJournal.pendingEraseIndices(flashPagesDir())) {
+                            if (st2.oldestPage > i) SyncJournal.append(flashPagesDir(), SyncJournal.OP_ERASED, i)
+                        }
+                        try { SyncJournal.compact(flashPagesDir()) } catch (_: Exception) {}
+                    }
                     val note2 = if (ackMode.value)
                         "after sync: pendant flash now ${st2.oldestPage}..${st2.newestPage} (ack mode: erased pages means acknowledged)"
                     else
@@ -1858,16 +1900,24 @@ class PendantViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return
         scope.launch(Dispatchers.IO) {
             try {
-                val dir = java.io.File(getApplication<Application>().filesDir, "flash_pages")
+                val dir = flashPagesDir()
                 val re = Regex("page_(\\d+)_session\\d+\\.bin")
-                val maxSaved = dir.listFiles { f -> f.name.startsWith("page_") }
-                    ?.mapNotNull { re.find(it.name)?.groupValues?.get(1)?.toInt() }
-                    ?.maxOrNull()
-                    ?: throw IllegalStateException("no pages saved on this phone yet")
-                s.deleteFlashPageUpTo(maxSaved)
+                // erase only the contiguous floor: every page at or below it is
+                // durably on this phone, so nothing the phone lacks is erased
+                val st = storageStatus(s)
+                val durable = SyncJournal.savedOrErasedIndices(dir).toMutableSet()
+                dir.listFiles { f -> f.name.startsWith("page_") }?.forEach {
+                    re.find(it.name)?.groupValues?.get(1)?.toIntOrNull()?.let { durable.add(it) }
+                }
+                val floor = SyncJournal.floorFrom(st.oldestPage - 1) { durable.contains(it) }
+                if (floor < st.oldestPage) throw IllegalStateException("no contiguous run of saved pages to erase")
+                SyncJournal.append(dir, SyncJournal.OP_ERASE_PENDING, floor)
+                s.deleteFlashPageUpTo(floor)
                 kotlinx.coroutines.delay(600)
-                _storageView.value = storageStatus(s)
-                _storageNote.value = "erased pendant pages up to $maxSaved (all already saved on this phone)"
+                val st2 = storageStatus(s)
+                if (st2.oldestPage > floor) SyncJournal.append(dir, SyncJournal.OP_ERASED, floor)
+                _storageView.value = st2
+                _storageNote.value = "erased pendant pages up to $floor (all already saved on this phone)"
             } catch (e: Exception) {
                 _storageNote.value = "could not erase: ${e.message}"
             }
@@ -1904,14 +1954,21 @@ class PendantViewModel(app: Application) : AndroidViewModel(app) {
                     notes.add("used the sync already running")
                 }
                 try {
+                    val dir = flashPagesDir()
                     val re = Regex("page_(\\d+)_session\\d+\\.bin")
-                    val maxSaved = flashPagesDir()
-                        .listFiles { f -> f.name.startsWith("page_") }
-                        ?.mapNotNull { re.find(it.name)?.groupValues?.get(1)?.toInt() }?.maxOrNull()
-                    if (maxSaved != null) {
-                        s.deleteFlashPageUpTo(maxSaved)
+                    // same contiguous-floor rule as every other erase: only
+                    // pages durably on this phone may leave the pendant
+                    val st = storageStatus(s)
+                    val durable = SyncJournal.savedOrErasedIndices(dir).toMutableSet()
+                    dir.listFiles { f -> f.name.startsWith("page_") }?.forEach {
+                        re.find(it.name)?.groupValues?.get(1)?.toIntOrNull()?.let { durable.add(it) }
+                    }
+                    val floor = SyncJournal.floorFrom(st.oldestPage - 1) { durable.contains(it) }
+                    if (floor >= st.oldestPage) {
+                        SyncJournal.append(dir, SyncJournal.OP_ERASE_PENDING, floor)
+                        s.deleteFlashPageUpTo(floor)
                         kotlinx.coroutines.delay(600)
-                        notes.add("pendant erased up to page $maxSaved")
+                        notes.add("pendant erased up to page $floor")
                     } else {
                         notes.add("nothing on the pendant to erase")
                     }
@@ -2615,7 +2672,15 @@ class PendantViewModel(app: Application) : AndroidViewModel(app) {
      *  as YYYY-MM-DD_session-N.txt, pruning mirrored copies older than 14
      *  days so Drive never accumulates them. */
     fun saveTranscript(session: Int, text: String) {
-        transcriptFile(session).writeText(text)
+        // atomic write: a crash mid-write can lose this transcript but never
+        // leave a half-written one behind
+        val f = transcriptFile(session)
+        val tmp = java.io.File(f.parentFile, f.name + ".part")
+        tmp.writeText(text)
+        if (!tmp.renameTo(f)) {
+            f.writeText(text)
+            tmp.delete()
+        }
         synchronized(driveMirrorLock) { mirrorTranscriptsToDrive() }
     }
 
