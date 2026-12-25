@@ -124,6 +124,7 @@ object ReflectionAi {
                         is Ok -> {
                             // Names that came up go into the on-phone People register.
                             try { PeopleRegister.mergeFromCard(context, today, res.text) } catch (_: Exception) {}
+                            try { FactsRegister.mergeFromCard(context, today, res.text) } catch (_: Exception) {}
                             // Open loops and the active experiment's nightly check come from the same card.
                             try { LoopStore.mergeFromCard(context, today, res.text) } catch (_: Exception) {}
                             try { ExperimentStore.recordCheckFromCard(context, today, res.text) } catch (_: Exception) {}
@@ -267,6 +268,7 @@ object ReflectionAi {
         sb.append("- Grade every list item with its evidence in square brackets: [OBSERVED, high], [OBSERVED, medium], [INTERPRETATION, low] or [HYPOTHESIS, low]. One instance is not a pattern; say so when the evidence is thin.\n")
         if (labelled) sb.append("- Lines are prefixed YOU (the wearer), OTHER (another voice) or UNSURE. Treat YOU turns as the wearer's own words.\n")
         sb.append("- Names, numbers and dates come from speech recognition and may be misheard; add (check) after any you are not sure of.\n")
+        sb.append("- A name heard in speech does not by itself identify who said something. Attribute a personal story to a named person only when the evidence is clear; otherwise say \"someone said\". Never merge two people who share a first name, and when a spoken name could match more than one person keep the transcript spelling and do not pick one.\n")
         sb.append("- Plain, kind, human English. No filler, no padding, no flattery. If the material is mostly ambient noise, TV or radio, say so honestly and leave the lists empty.\n")
         sb.append("- Do not note sensitive details about other people (health, money, relationships) unless the wearer needs them to act, and never guess at private matters.\n")
         if (layer != "daily") {
@@ -283,9 +285,14 @@ object ReflectionAi {
         sb.append("- wins: array of up to " + (if (layer == "daily") 5 else 8) + " strings, each graded and cited\n")
         sb.append("- improve: array of up to 4 strings, honest and specific\n")
         sb.append("- commitments: array of up to 4 strings, things the person said they would do\n")
-        sb.append("- actions: array of things the person owes or is owed, each {\"what\": short item, \"owner\": \"you\"|\"them\"|\"unclear\", \"person\": name or \"\", \"due\": in the speaker's words or \"\", \"area\": \"work\"|\"personal\"|\"\", \"cite\": \"session-N\"}. Only things actually said.\n")
+        sb.append("- actions: array of things the person owes or is owed, each {\"what\": short item, \"owner\": \"you\"|\"them\"|\"unclear\", \"person\": name or \"\", \"due\": in the speaker's words or \"\", \"area\": \"work\"|\"personal\"|\"\", \"cite\": \"session-N\"}.\n")
+        sb.append("  WHOSE TASK: the person who says they will do something, or who is asked and accepts, owns it. When another speaker takes a job (\"I'll take that sign down\"), it is theirs even if the wearer raised it or benefits: owner \"them\". When the speaker is unresolved, leave owner \"unclear\": never fill in \"you\".\n")
+        sb.append("  IMPLICIT COMMITMENTS COUNT: when the wearer says they will do concrete work (\"I'll check the bootloader version\", \"we need to profile the scroll lag\" about their own work), extract it even without the word task or a deadline. Name the concrete object. Skip vague intentions such as \"we should look into it\".\n")
+        sb.append("  An explicit \"remind me to ...\" or \"don't let me forget ...\" from the wearer is a direct task request, ordinary errands included: extract the requested action and preserve any explicit date or time in \"due\". Never invent a time for a date-only request.\n")
+        sb.append("  Skip status observations (\"Morgan is working on the proposal\") and casual group logistics (\"carry some water for everyone\") unless the wearer asks to be reminded. Only things actually said.\n")
         sb.append("- people: array of people who came up, each {\"name\": best spelling, \"relationship\": only if said aloud or \"\", \"note\": one short line or \"\", \"cite\": \"session-N\"}. Never invent a relationship.\n")
         sb.append("- keep: array of up to 3 strings: things going well enough to keep doing, each with a cite\n")
+        sb.append("- facts: array of up to 2 NEW things the wearer learned about themselves or their world from today's sessions, each {\"content\": one sentence, \"category\": \"system\" (about the wearer) or \"interesting\" (insight from others), \"tags\": up to 4 short tags, \"headline\": at most 5 words, \"cite\": \"session-N\"}. Nothing new, empty array. Never restate what a transcript plainly shows unless it says something durable about the wearer.\n")
         if (labelled) sb.append("- communication: array of up to 3 strings, built only from YOU turns: how the wearer came across (clarity, hedging, talking over others, handling a hard moment), each with a cite and one concrete suggestion. Leave it empty if there are only a few YOU turns.\n")
         else sb.append("- communication: leave as an empty array\n")
         sb.append("- focus: one behaviour worth practising next, as one sentence, only if the evidence supports a real opportunity (otherwise an empty string)\n")

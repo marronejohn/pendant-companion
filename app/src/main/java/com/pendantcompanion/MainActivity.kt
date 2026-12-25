@@ -364,6 +364,7 @@ fun DeviceInfoCard(s: Connected, vm: PendantViewModel, onDisconnect: () -> Unit)
         AiCard(vm)
         NextArrow("Step 7 of 8: Daily reflection")
         ReflectionCard(vm)
+        FactsCard(vm)
         NextArrow("Step 8 of 8: Other voices (optional)")
         VoicesCard()
         Spacer(Modifier.height(16.dp))
@@ -707,6 +708,47 @@ fun ReflectionCard(vm: PendantViewModel) {
                     Text(
                         rv.kind.replaceFirstChar { c -> c.uppercaseChar() } + " (" + rv.label + "): " + rv.summary.take(200),
                         style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun FactsCard(vm: PendantViewModel) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var version by remember { mutableStateOf(0) }
+    val facts = remember(version) { FactsRegister.load(ctx) }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("What it learned", style = MaterialTheme.typography.titleMedium)
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            Text(
+                "Facts the daily AI card picked up about you and your world, kept on the phone only. Up to two new facts a day, deduplicated; clear them any time.",
+                style = MaterialTheme.typography.bodySmall)
+            if (facts.isEmpty()) {
+                Text("Nothing learned yet. Facts appear after a daily card runs with new material.",
+                     style = MaterialTheme.typography.bodySmall,
+                     color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                facts.sortedByDescending { it.lastSeen }.take(15).forEach { f ->
+                    Column {
+                        Text(
+                            (if (f.headline.isNotBlank()) f.headline else f.content.take(48)) +
+                                (if (f.sessions.isNotEmpty()) "  " + f.sessions.joinToString(" ") { "s$it" } else ""),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold)
+                        Text(f.content + (if (f.lastSeen.isNotBlank()) "  \u00B7 $f.lastSeen" else ""),
+                             style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                if (facts.size > 15) Text("+ ${facts.size - 15} earlier facts", style = MaterialTheme.typography.labelSmall,
+                                          color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { version++ }) { Text("Refresh") }
+                if (facts.isNotEmpty()) {
+                    Button(onClick = { FactsRegister.clear(ctx); version++ }) { Text("Clear all") }
                 }
             }
         }
