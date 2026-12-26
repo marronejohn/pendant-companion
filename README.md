@@ -1,3 +1,5 @@
+<p align="left"><img src="icon.png" alt="Pendant Companion icon" width="120"></p>
+
 # Pendant Companion
 
 A privacy-first Android app for the Limitless/Omi pendant (LS-PT-01).
