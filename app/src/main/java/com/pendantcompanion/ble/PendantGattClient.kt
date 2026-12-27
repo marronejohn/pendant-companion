@@ -41,6 +41,8 @@ class PendantGattClient(
     private var closed = false
     private var bondRequested = false
     private var bondReconnecting = false
+    private var bondEarly = false
+    private var bondRetryUsed = false
     private var bondReceiver: BroadcastReceiver? = null
     private val handler = Handler(Looper.getMainLooper())
     @Volatile var negotiatedMtu: Int = 23
@@ -152,7 +154,20 @@ class PendantGattClient(
                     BluetoothDevice.BOND_NONE -> {
                         context.unregisterReceiver(this); bondReceiver = null
                         closeGatt()
-                        listener.onClosed("Pendant refused pairing (bond rejected)")
+                        val why = i.getIntExtra("android.bluetooth.device.extra.REASON", -999)
+                        val r = bondReasonText(why)
+                        if (!bondRetryUsed) {
+                            // One clean retry: drop any stale bond the phone still
+                            // holds (a migrated or half-cleared pairing makes the
+                            // pendant refuse a new one), then reconnect and pair
+                            // early, before any GATT work.
+                            bondRetryUsed = true
+                            bondRequested = false
+                            removeBondQuietly(d)
+                            handler.postDelayed({ bondEarly = true; reconnect() }, 600)
+                        } else {
+                            listener.onClosed("Pendant refused pairing (bond rejected" + r + ")")
+                        }
                     }
                 }
             }
@@ -166,10 +181,46 @@ class PendantGattClient(
         }
     }
 
+    private fun bondReasonText(reason: Int): String {
+        // Stack reason codes from ACTION_BOND_STATE_CHANGED's hidden extra;
+        // best-effort labels, the raw number is always included.
+        return when (reason) {
+            1 -> ", reason 1 (auth failed)"
+            2 -> ", reason 2 (pendant refused the pairing request)"
+            3 -> ", reason 3 (pendant dropped the link during pairing)"
+            4 -> ", reason 4 (discovery)"
+            5 -> ", reason 5 (pairing timed out)"
+            6 -> ", reason 6 (pairing aborted)"
+            -999 -> ""
+            else -> ", reason " + reason
+        }
+    }
+
+    private fun removeBondQuietly(d: BluetoothDevice) {
+        try {
+            if (d.bondState != BluetoothDevice.BOND_NONE) {
+                val m = BluetoothDevice::class.java.getMethod("removeBond")
+                m.isAccessible = true
+                m.invoke(d)
+            }
+        } catch (_: Exception) {}
+    }
+
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             when (newState) {
-                BluetoothProfile.STATE_CONNECTED -> g.requestMtu(498)
+                BluetoothProfile.STATE_CONNECTED -> {
+                    val d0 = device
+                    if (bondEarly && d0 != null && d0.bondState != BluetoothDevice.BOND_BONDED && !bondRequested) {
+                        // Retry path: pair before any GATT work (MTU, discovery,
+                        // subscribe). Some stacks refuse a bond requested after a
+                        // descriptor write is already pending.
+                        bondRequested = true
+                        startBond(d0)
+                    } else {
+                        g.requestMtu(498)
+                    }
+                }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     if (bondReconnecting) {
                         bondReconnecting = false

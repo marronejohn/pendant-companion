@@ -13,22 +13,25 @@ android {
         applicationId = "com.pendantcompanion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 42
-        versionName = "0.17.2"
+        versionCode = 43
+        versionName = "0.17.3"
         ndk { abiFilters += "arm64-v8a" }
     }
-    externalNativeBuild {
-        cmake {
-            path = file("src/cpp/CMakeLists.txt")
-            version = "3.22.1"
+    // v0.17.3: native libs are the ones already shipped in v0.17.1 (unchanged
+    // code), supplied from PC_JNILIBS so a release build needs no NDK.
+    sourceSets["main"].jniLibs.srcDirs(System.getenv("PC_JNILIBS") ?: "/tmp/pc-libs")
+    signingConfigs {
+        create("pendant") {
+            storeFile = file(System.getenv("PC_KS") ?: "pendant.keystore")
+            storePassword = System.getenv("PC_KS_PASS")
+            keyAlias = System.getenv("PC_KS_ALIAS") ?: "pendant"
+            keyPassword = System.getenv("PC_KS_PASS")
         }
     }
     buildTypes {
         release {
             isMinifyEnabled = false
-            // installable without a release key: debug-keystore signing, same
-            // package John already sideloads
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("pendant")
         }
     }
     packaging {
