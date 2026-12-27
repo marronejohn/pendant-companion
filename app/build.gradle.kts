@@ -13,8 +13,8 @@ android {
         applicationId = "com.pendantcompanion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 43
-        versionName = "0.17.3"
+        versionCode = 44
+        versionName = "0.17.4"
         ndk { abiFilters += "arm64-v8a" }
     }
     // v0.17.3: native libs are the ones already shipped in v0.17.1 (unchanged

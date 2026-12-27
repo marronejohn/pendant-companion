@@ -44,6 +44,14 @@ class PendantGattClient(
     private var bondEarly = false
     private var bondRetryUsed = false
     private var bondReceiver: BroadcastReceiver? = null
+    private var linkUp = false
+    private var ready = false
+    private var pendingBond = false
+    private var reconnectQueued = false
+    private var reconnectAttempts = 0
+    private var reconnectRunnable: Runnable? = null
+    private var watchdog: Runnable? = null
+    private val MAX_RECONNECTS = 4
     private val handler = Handler(Looper.getMainLooper())
     @Volatile var negotiatedMtu: Int = 23
         private set
@@ -67,6 +75,12 @@ class PendantGattClient(
     fun connect(device: BluetoothDevice) {
         this.device = device
         closed = false
+        linkUp = false
+        ready = false
+        pendingBond = false
+        reconnectQueued = false
+        reconnectAttempts = 0
+        disarmWatchdog()
         gatt = if (Build.VERSION.SDK_INT >= 23) {
             device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
         } else {
@@ -75,9 +89,59 @@ class PendantGattClient(
     }
 
     private fun reconnect() {
+        reconnectQueued = false
         val d = device ?: return
         closed = false
+        linkUp = false
         gatt = d.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        armWatchdog()
+    }
+
+    /**
+     * Drop the current link and re-connect after [delayMs] ms, replacing any
+     * reconnect already queued (last one wins). Used for the expected link
+     * drops around bonding and for bond retries.
+     */
+    private fun queueReconnect(delayMs: Long) {
+        reconnectRunnable?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            reconnectRunnable = null
+            reconnectQueued = false
+            reconnect()
+        }
+        reconnectRunnable = r
+        reconnectQueued = true
+        if (!closed) {
+            bondReconnecting = true
+            closeGatt()
+        }
+        handler.postDelayed(r, delayMs)
+    }
+
+    /** If the pendant stalls during pairing setup, stop waiting and report. */
+    private fun armWatchdog() {
+        disarmWatchdog()
+        val r = Runnable {
+            watchdog = null
+            if (!ready && !closed) {
+                val bs = device?.bondState ?: BluetoothDevice.BOND_NONE
+                closeGatt()
+                listener.onClosed("Pendant connection stalled during pairing (bond state " + bondStateName(bs) + ")")
+            }
+        }
+        watchdog = r
+        handler.postDelayed(r, 8000)
+    }
+
+    private fun disarmWatchdog() {
+        watchdog?.let { handler.removeCallbacks(it) }
+        watchdog = null
+    }
+
+    private fun bondStateName(s: Int): String = when (s) {
+        BluetoothDevice.BOND_BONDED -> "bonded"
+        BluetoothDevice.BOND_BONDING -> "pairing"
+        else -> "not bonded"
     }
 
     fun send(data: ByteArray): Boolean {
@@ -146,14 +210,13 @@ class PendantGattClient(
                 when (dd.bondState) {
                     BluetoothDevice.BOND_BONDED -> {
                         context.unregisterReceiver(this); bondReceiver = null
+                        pendingBond = false
                         // Reconnect so the stack brings the link up encrypted.
-                        bondReconnecting = true
-                        closeGatt()
-                        handler.postDelayed({ reconnect() }, 300)
+                        queueReconnect(300)
                     }
                     BluetoothDevice.BOND_NONE -> {
                         context.unregisterReceiver(this); bondReceiver = null
-                        closeGatt()
+                        pendingBond = false
                         val why = i.getIntExtra("android.bluetooth.device.extra.REASON", -999)
                         val r = bondReasonText(why)
                         if (!bondRetryUsed) {
@@ -164,14 +227,17 @@ class PendantGattClient(
                             bondRetryUsed = true
                             bondRequested = false
                             removeBondQuietly(d)
-                            handler.postDelayed({ bondEarly = true; reconnect() }, 600)
+                            handler.postDelayed({ bondEarly = true; queueReconnect(600) }, 200)
                         } else {
+                            closeGatt()
                             listener.onClosed("Pendant refused pairing (bond rejected" + r + ")")
                         }
                     }
                 }
             }
         }
+        pendingBond = true
+        armWatchdog()
         bondReceiver = receiver
         context.registerReceiver(receiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
         if (!d.createBond()) {
@@ -210,6 +276,8 @@ class PendantGattClient(
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    linkUp = true
+                    disarmWatchdog()
                     val d0 = device
                     if (bondEarly && d0 != null && d0.bondState != BluetoothDevice.BOND_BONDED && !bondRequested) {
                         // Retry path: pair before any GATT work (MTU, discovery,
@@ -222,11 +290,26 @@ class PendantGattClient(
                     }
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    if (closed) return
                     if (bondReconnecting) {
                         bondReconnecting = false
                         return
                     }
-                    val reason = "Disconnected (status $status)"
+                    val bs = device?.bondState ?: BluetoothDevice.BOND_NONE
+                    // The stack tears the LE link down around bonding (HCI 0x16,
+                    // "terminated by local host": status 22). While a pairing is
+                    // in flight or freshly bonded that drop is expected: wait for
+                    // the bond outcome or reconnect with a backoff instead of
+                    // reporting a failure.
+                    if (!ready && reconnectAttempts < MAX_RECONNECTS &&
+                        (pendingBond || bs == BluetoothDevice.BOND_BONDING || bs == BluetoothDevice.BOND_BONDED)
+                    ) {
+                        reconnectAttempts++
+                        queueReconnect(400L * reconnectAttempts)
+                        return
+                    }
+                    val extra = if (reconnectAttempts > 0) " after " + reconnectAttempts + " reconnect tries" else ""
+                    val reason = "Disconnected (status $status, bond state " + bondStateName(bs) + ")" + extra
                     closeGatt()
                     listener.onClosed(reason)
                 }
@@ -298,6 +381,9 @@ class PendantGattClient(
                 bondRequested = true
                 startBond(d)
             } else {
+                ready = true
+                reconnectAttempts = 0
+                disarmWatchdog()
                 listener.onReady(negotiatedMtu)
             }
         }
@@ -325,6 +411,10 @@ class PendantGattClient(
     }
 
     fun release() {
+        closed = true
+        disarmWatchdog()
+        reconnectRunnable?.let { handler.removeCallbacks(it) }
+        reconnectRunnable = null
         bondReceiver?.let { try { context.unregisterReceiver(it) } catch (_: Exception) {} }
         bondReceiver = null
         closeGatt()
