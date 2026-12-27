@@ -118,13 +118,30 @@ class PendantGattClient(
         handler.postDelayed(r, delayMs)
     }
 
-    /** If the pendant stalls during pairing setup, stop waiting and report. */
+    /**
+     * Watchdog for pairing setup. Stage 1 (8 s): if the bond is still stuck in
+     * BONDING, the pendant is not answering the pairing handshake; cancel it so
+     * the bond receiver sees BOND_NONE and either retries cleanly or reports
+     * the rejection reason. Stage 2 (12 s later): report honestly.
+     */
     private fun armWatchdog() {
         disarmWatchdog()
         val r = Runnable {
             watchdog = null
-            if (!ready && !closed) {
-                val bs = device?.bondState ?: BluetoothDevice.BOND_NONE
+            if (ready || closed) return@Runnable
+            val bs = device?.bondState ?: BluetoothDevice.BOND_NONE
+            if (bs == BluetoothDevice.BOND_BONDING) {
+                cancelBondQuietly(device)
+                val r2 = Runnable {
+                    watchdog = null
+                    if (ready || closed) return@Runnable
+                    val bs2 = device?.bondState ?: BluetoothDevice.BOND_NONE
+                    closeGatt()
+                    listener.onClosed("Pairing stalled with the pendant (bond state " + bondStateName(bs2) + "). If a pairing prompt appeared, accept it, then run setup again")
+                }
+                watchdog = r2
+                handler.postDelayed(r2, 12000)
+            } else {
                 closeGatt()
                 listener.onClosed("Pendant connection stalled during pairing (bond state " + bondStateName(bs) + ")")
             }
@@ -270,6 +287,21 @@ class PendantGattClient(
                 m.invoke(d)
             }
         } catch (_: Exception) {}
+    }
+
+    private fun cancelBondQuietly(d: BluetoothDevice?) {
+        if (d == null) return
+        try {
+            val m = BluetoothDevice::class.java.getMethod("cancelBondProcess")
+            m.isAccessible = true
+            m.invoke(d)
+        } catch (_: Exception) {
+            try {
+                val m = BluetoothDevice::class.java.getMethod("removeBond")
+                m.isAccessible = true
+                m.invoke(d)
+            } catch (_: Exception) {}
+        }
     }
 
     private val callback = object : BluetoothGattCallback() {
