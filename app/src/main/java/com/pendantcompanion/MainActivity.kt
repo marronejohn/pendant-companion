@@ -1210,9 +1210,15 @@ fun AiCard(vm: PendantViewModel) {
             Button(onClick = { vm.testAiKey() }) { Text("Save & test key") }
             OutlinedTextField(
                 value = model, onValueChange = { vm.setAiModel(it) },
-                label = { Text("Model (default: " + if (provider == "gemini") "gemini-2.5-flash)" else "gpt-4o-mini)") },
+                label = { Text("Model (default: " + if (provider == "gemini") "gemini-3.5-flash-lite)" else "gpt-4o-mini)") },
                 singleLine = true, modifier = Modifier.fillMaxWidth(),
             )
+            if (provider == "gemini") {
+                Text(
+                    "Leave blank for the app's default. If a service retires or rejects the model, the app asks that service's own catalogue which models your key can use, picks the best one and saves it here, so cards keep writing.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             if (provider == "openai") {
                 OutlinedTextField(
                     value = baseUrl, onValueChange = { vm.setAiBaseUrl(it) },
@@ -1231,7 +1237,7 @@ fun AiCard(vm: PendantViewModel) {
             Text(
                 "Setting up, once:\n" +
                     "1. Choose the transcripts folder (Step 1 card). Cards are saved there.\n" +
-                    "2. Get a free key. Gemini: open aistudio.google.com in a browser, sign in, tap Get API key, create one, copy it. Groq and OpenRouter also give free keys, no card needed (console.groq.com/keys, openrouter.ai/keys).\n" +
+                    "2. Get a free key. The presets use free tiers, no card needed: Gemini (aistudio.google.com, Get API key), Groq (console.groq.com/keys), OpenRouter (openrouter.ai/keys, use its :free models). Other is for any OpenAI-compatible service you bring yourself, free or paid (Mistral, Cerebras, Grok, GitHub Models, a local Ollama).\n" +
                     "3. Paste the key above and tap Save & test key. You should see 'Key works'.\n" +
                     "4. Turn on Write cards automatically and set the card time (9 pm is a good default).\n" +
                     "5. Tap Write today's card now to see one straight away.\n" +

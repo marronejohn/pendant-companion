@@ -40,8 +40,22 @@ object ReflectionAi {
     fun key(p: android.content.SharedPreferences): String = p.getString("ai_api_key", "") ?: ""
     fun model(p: android.content.SharedPreferences): String =
         (p.getString("ai_model", "") ?: "").trim().ifBlank {
-            if (provider(p) == "gemini") "gemini-2.5-flash" else "gpt-4o-mini"
+            if (provider(p) == "gemini") DEFAULT_GEMINI_MODEL else "gpt-4o-mini"
         }
+
+    /** Google retired gemini-2.5-flash for new projects (Dec 2026): new keys
+     *  get "no longer available to new users". This stays one constant ahead
+     *  of the deprecations page; the self-healing path below covers the rest. */
+    const val DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+    /** True when a stored Gemini model is one Google retired for new projects
+     *  (2.x and older). Blank counts as retired so a fresh install resolves. */
+    fun geminiModelLooksRetired(m: String): Boolean {
+        val t = m.trim().lowercase()
+        if (t.isBlank()) return true
+        val minor = Regex("gemini-(\\d+)").find(t)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        return minor < 3
+    }
     fun baseUrl(p: android.content.SharedPreferences): String = (p.getString("ai_base_url", "") ?: "").trim()
     fun enabled(p: android.content.SharedPreferences): Boolean =
         p.getBoolean("ai_enabled", false) && key(p).isNotBlank() &&
@@ -326,7 +340,12 @@ object ReflectionAi {
     private data class Ok(val text: String) : Result()
     private data class Err(val msg: String) : Result()
 
-    private fun call(p: android.content.SharedPreferences, prompt: String, expectJson: Boolean = true): Result {
+    private fun call(p: android.content.SharedPreferences, prompt: String, expectJson: Boolean = true): Result =
+        callOnce(p, prompt, expectJson, allowGeminiHeal = true)
+
+    private fun callOnce(
+        p: android.content.SharedPreferences, prompt: String, expectJson: Boolean, allowGeminiHeal: Boolean,
+    ): Result {
         val key = key(p)
         return try {
             val (url, body, headers) = when (provider(p)) {
@@ -354,14 +373,155 @@ object ReflectionAi {
             val json = if (expectJson) extractJson(text) ?: return Err("the reply had no JSON object in it") else text
             Ok(json)
         } catch (e: Exception) {
-            Err(e.message ?: e.javaClass.simpleName)
+            val msg = e.message ?: e.javaClass.simpleName
+            // self-heal: Google retires models without warning, so a
+            // model-not-found reply re-resolves from the key's own catalogue
+            // and retries once with the model it names
+            if (allowGeminiHeal &&
+                (msg.contains("404") || msg.contains("NOT_FOUND", ignoreCase = true) ||
+                    msg.contains("not found", ignoreCase = true) ||
+                    msg.contains("no longer available", ignoreCase = true))
+            ) {
+                val healed = if (provider(p) == "gemini") pickAndStoreGeminiModel(p)
+                             else pickAndStoreOpenAiModel(p)
+                if (healed != null) {
+                    return callOnce(p, prompt, expectJson, allowGeminiHeal = false)
+                }
+            }
+            Err(msg)
         }
+    }
+
+    /** GET the model catalogue for this key; null when the call fails. */
+    fun listGeminiModels(k: String): String? {
+        if (k.isBlank()) return null
+        return try {
+            val conn = URL("https://generativelanguage.googleapis.com/v1beta/models?key=" +
+                java.net.URLEncoder.encode(k, "UTF-8") + "&pageSize=200").openConnection() as HttpURLConnection
+            conn.connectTimeout = 30_000
+            conn.readTimeout = 60_000
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.readBytes()?.decodeToString() ?: ""
+            conn.disconnect()
+            if (code in 200..299) text else null
+        } catch (_: Exception) { null }
+    }
+
+    /** Picks the best Gemini chat model from a /v1beta/models catalogue.
+     *  Pure, so it is unit-testable. Order: the newest gemini-N.x flash-lite,
+     *  else the newest gemini-N.x flash. Image/audio/embedding and local
+     *  gemma models are skipped, as is anything without generateContent. */
+    fun pickGeminiModel(catalogueJson: String): String? {
+        val models = try { JSONObject(catalogueJson).optJSONArray("models") } catch (_: Exception) { null } ?: return null
+        fun blocked(n: String) = listOf("embedding", "aqa", "tts", "image", "imagen", "veo",
+            "native-audio", "live", "gemma", "learnlm").any { n.contains(it) }
+        fun versionOf(n: String): Pair<Int, Int> {
+            val g = Regex("gemini-(\\d+)[.-](\\d+)").find(n)?.groupValues
+            return (g?.get(1)?.toIntOrNull() ?: 0) to (g?.get(2)?.toIntOrNull() ?: 0)
+        }
+        val lite = mutableListOf<String>(); val flash = mutableListOf<String>()
+        for (i in 0 until models.length()) {
+            val o = models.optJSONObject(i) ?: continue
+            val raw = o.optString("name").removePrefix("models/")
+            val methods = o.optJSONArray("supportedGenerationMethods")
+                ?: o.optJSONArray("supportedActions") ?: continue
+            var canGenerate = false
+            for (j in 0 until methods.length()) {
+                val m = methods.optString(j).lowercase()
+                if (m == "generatecontent" || m == "generate_content") canGenerate = true
+            }
+            if (!canGenerate) continue
+            val n = raw.lowercase()
+            if (blocked(n) || !n.startsWith("gemini-")) continue
+            if (n.contains("flash-lite")) lite.add(raw) else if (n.contains("flash")) flash.add(raw)
+        }
+        fun newest(list: List<String>): String? = list.maxByOrNull { raw ->
+            val (a, b) = versionOf(raw.lowercase()); a * 1000 + b }
+        return newest(lite) ?: newest(flash)
+    }
+
+    /** Resolves the best available Gemini model for this key from Google's
+     *  own catalogue and stores it as the model to use. */
+    fun pickAndStoreGeminiModel(p: android.content.SharedPreferences): String? {
+        val m = pickGeminiModel(listGeminiModels(key(p).trim()) ?: return null) ?: return null
+        if (m.isNotBlank() && m != model(p)) p.edit().putString("ai_model", m).apply()
+        return m
+    }
+
+    /** GET the OpenAI-compatible model catalogue for this base URL; null when
+     *  the call fails or the service has no /models route. */
+    fun listOpenAiModels(baseUrl: String, k: String): String? {
+        val b = baseUrl.trim()
+        if (b.isBlank() || k.isBlank()) return null
+        return try {
+            val conn = URL(b.trimEnd('/') + "/models").openConnection() as HttpURLConnection
+            conn.connectTimeout = 30_000
+            conn.readTimeout = 60_000
+            conn.setRequestProperty("Authorization", "Bearer $k")
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.readBytes()?.decodeToString() ?: ""
+            conn.disconnect()
+            if (code in 200..299) text else null
+        } catch (_: Exception) { null }
+    }
+
+    /** Picks a chat model from an OpenAI-compatible /models catalogue. Pure,
+     *  so it is unit-testable. The preference follows the service: Grok picks
+     *  a fast/mini Grok, Groq and OpenRouter pick gpt-oss, anything else takes
+     *  a :free id or the first chat model. Image/audio/embedding endpoints are
+     *  skipped: the test call that follows still proves the pick really works. */
+    fun pickOpenAiCompatibleModel(catalogueJson: String, baseUrl: String): String? {
+        val data = try { JSONObject(catalogueJson).optJSONArray("data") } catch (_: Exception) { null } ?: return null
+        fun blocked(id: String) = listOf("embed", "whisper", "tts", "audio", "transcribe",
+            "moderation", "guard", "image", "imagine", "rerank").any { id.contains(it) }
+        val ids = mutableListOf<String>()
+        for (i in 0 until data.length()) {
+            val id = data.optJSONObject(i)?.optString("id") ?: continue
+            if (id.isNotBlank() && !blocked(id.lowercase())) ids.add(id)
+        }
+        if (ids.isEmpty()) return null
+        fun newestOf(list: List<String>): String? = list.maxByOrNull { id ->
+            Regex("(\\d+)").findAll(id).take(3).fold(0L) { acc, m ->
+                acc * 1000 + (m.value.toLongOrNull() ?: 0L) } }
+        val host = baseUrl.lowercase()
+        val fav = when {
+            host.contains("x.ai") -> "grok"
+            host.contains("openrouter") || host.contains("groq.com") -> "gpt-oss"
+            else -> ""
+        }
+        if (fav.isNotBlank()) {
+            val fam = ids.filter { it.lowercase().contains(fav) }
+            val cheap = fam.filter { val l = it.lowercase()
+                l.contains("fast") || l.contains("mini") || l.contains("lite") }
+            newestOf(if (cheap.isNotEmpty()) cheap else fam)?.let { return it }
+        }
+        val free = ids.filter { it.lowercase().contains(":free") }
+        if (free.isNotEmpty()) return newestOf(free) ?: free.first()
+        return ids.first()
+    }
+
+    /** Resolves a workable model for this OpenAI-compatible service from its
+     *  own /models catalogue and stores it as the model to use. */
+    fun pickAndStoreOpenAiModel(p: android.content.SharedPreferences): String? {
+        val m = pickOpenAiCompatibleModel(listOpenAiModels(baseUrl(p), key(p).trim()) ?: return null, baseUrl(p)) ?: return null
+        if (m.isNotBlank() && m != model(p)) p.edit().putString("ai_model", m).apply()
+        return m
     }
 
     /** One tiny call to prove a key works before cards depend on it. */
     fun testKey(p: android.content.SharedPreferences): String {
         val k = key(p).trim()
         if (k.isBlank()) return "No key entered yet."
+        if (provider(p) == "gemini" && geminiModelLooksRetired(model(p))) {
+            // stored model is one Google retired for new projects: resolve the
+            // best model this key can actually use and use it from now on
+            pickAndStoreGeminiModel(p)
+        }
+        if (provider(p) == "openai" && (p.getString("ai_model", "") ?: "").isBlank()) {
+            pickAndStoreOpenAiModel(p)
+        }
         return when (val r = call(p, "Reply with the single word OK.", expectJson = false)) {
             is Ok -> if (r.text.isNotBlank()) "Key works: ${model(p)} replied."
                      else "Reached the service but got an empty reply."

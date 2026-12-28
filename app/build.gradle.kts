@@ -13,8 +13,8 @@ android {
         applicationId = "com.pendantcompanion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 45
-        versionName = "0.17.5"
+        versionCode = 46
+        versionName = "0.17.6"
         ndk { abiFilters += "arm64-v8a" }
     }
     // v0.17.3: native libs are the ones already shipped in v0.17.1 (unchanged
@@ -63,6 +63,9 @@ dependencies {
     implementation("com.google.protobuf:protobuf-javalite:4.28.3")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     testImplementation("junit:junit:4.13.2")
+    // real org.json for unit tests: android.jar stubs return null and every
+    // catalogue-picker test would fail against them
+    testImplementation("org.json:json:20240303")
 }
 
 protobuf {
