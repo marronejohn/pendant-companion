@@ -65,7 +65,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // real org.json for unit tests: android.jar stubs return null and every
     // catalogue-picker test would fail against them
-    testImplementation("org.json:json:20240303")
+    testImplementation("org.json:json:20260719")
 }
 
 protobuf {
